@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
+
+import pandas as pd
 from zoneinfo import ZoneInfo
 
 from .calendar_update import run as calendar_update
@@ -12,6 +14,7 @@ from .services.archive_day import archive_day
 from .services.etf_index_repair import repair_etf_exchange, repair_indexes
 from .services.index_minute import retention as index_retention
 from .services.serv00_audit import audit_trade_date
+from .services.serv00_online import build_daily, upload_daily_records
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -36,6 +39,45 @@ def prune_parquet(keep: int = 5) -> list[str]:
 def _sector_parquet_exists(trade_date: str) -> bool:
     day = datetime.fromisoformat(trade_date)
     return (DATA_DIR / "archive" / day.strftime("%Y/%m") / f"{trade_date}.parquet").exists()
+
+
+def publish_sector_daily(trade_date: str) -> dict:
+    """Publish one day's final sector observations to Serv00 from archived minutes."""
+    day = datetime.fromisoformat(trade_date)
+    path = DATA_DIR / "archive" / day.strftime("%Y/%m") / f"{trade_date}.parquet"
+    if not path.is_file():
+        raise FileNotFoundError(f"sector parquet missing: {path}")
+
+    frame = pd.read_parquet(path)
+    required = {
+        "source", "sector_code", "sector_type", "sector_name", "trade_date",
+        "minute_ts", "avg_price", "pct_change", "in_amount", "out_amount",
+        "net_amount", "net_ratio",
+    }
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f"sector parquet missing columns: {sorted(missing)}")
+    frame = frame.loc[frame["trade_date"].astype(str) == trade_date].copy()
+    frame = frame.dropna(subset=["source", "sector_code", "minute_ts", "net_amount"])
+    frame["minute_ts"] = pd.to_datetime(frame["minute_ts"], utc=True, errors="coerce")
+    frame = frame.dropna(subset=["minute_ts"])
+    if frame.empty:
+        raise RuntimeError(f"no valid sector minutes for {trade_date}")
+
+    records = build_daily(frame)
+    if not records:
+        raise RuntimeError(f"no daily sector records for {trade_date}")
+    if len(records) != 229:
+        raise RuntimeError(
+            f"incomplete sector coverage for {trade_date}: {len(records)}/229; "
+            "daily upload skipped"
+        )
+    uploaded = upload_daily_records(records)
+    if uploaded != len(records):
+        raise RuntimeError(f"Serv00 daily upload incomplete: {uploaded}/{len(records)}")
+    print(f"[FUNDFLOW:DAILY] Serv00 uploaded={uploaded} date={trade_date}", flush=True)
+    return {"ok": True, "trade_date": trade_date, "sectors": len(records),
+            "serv00_upserted": uploaded, "source": "sector parquet final minute"}
 
 
 def run(
@@ -101,6 +143,18 @@ def run(
                 }
 
         status["steps"]["crate_archive"] = archive_day(trade_date)
+        # CrateDB daily is already rebuilt by archive_day; publish the same
+        # day's sector close observations to Serv00 without fetching Sina daily.
+        if not archive_only:
+            try:
+                status["steps"]["serv00_sector_daily"] = publish_sector_daily(trade_date)
+            except Exception as exc:
+                status["steps"]["serv00_sector_daily"] = {
+                    "ok": False, "error": f"{type(exc).__name__}: {exc}",
+                }
+                atomic_json(status_path, status)
+                print(f"[FUNDFLOW:DAILY] failed: {exc}", flush=True)
+
 
         # Retention is allowed only after both Sector and Index archives validate.
         status["steps"]["index_1m_retention"] = index_retention()
@@ -117,7 +171,10 @@ def run(
                 calendar_update()
                 status["steps"]["calendar_update"] = {"ok": True}
 
-        status["state"] = "SUCCESS"
+        status["state"] = (
+            "PARTIAL" if status["steps"].get("serv00_sector_daily", {}).get("ok") is False
+            else "SUCCESS"
+        )
         status["finished_at"] = datetime.now(TZ).isoformat(timespec="seconds")
         atomic_json(status_path, status)
         print(json.dumps(status, ensure_ascii=False, indent=2), flush=True)
