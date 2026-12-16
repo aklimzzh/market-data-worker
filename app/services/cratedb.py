@@ -89,9 +89,9 @@ ON CONFLICT (source,sector_code,trade_date) DO UPDATE SET
  avg_price=excluded.avg_price,pct_change=excluded.pct_change,
  in_amount=coalesce(excluded.in_amount,in_amount),
  out_amount=coalesce(excluded.out_amount,out_amount),
- net_amount=excluded.net_amount,net_ratio=excluded.net_ratio,turnover=excluded.turnover,
- main_net_amount=excluded.main_net_amount,main_net_ratio=excluded.main_net_ratio,
- main_compass=excluded.main_compass,main_compass_count=excluded.main_compass_count
+ net_amount=excluded.net_amount,net_ratio=excluded.net_ratio,turnover=coalesce(excluded.turnover,turnover),
+ main_net_amount=coalesce(excluded.main_net_amount,main_net_amount),main_net_ratio=coalesce(excluded.main_net_ratio,main_net_ratio),
+ main_compass=coalesce(excluded.main_compass,main_compass),main_compass_count=coalesce(excluded.main_compass_count,main_compass_count)
 """
 
 

@@ -14,8 +14,8 @@ from .services.archive_day import archive_day
 from .services.etf_index_repair import repair_etf_exchange, repair_indexes
 from .services.index_minute import retention as index_retention
 from .services.serv00_audit import audit_trade_date
-from .services.serv00_online import build_daily, upload_daily_records
-from .sector_daily_extras import enrich_current_day
+from .services.serv00_online import build_daily
+from .sector_daily_extras import fetch_extras, prior_trade_dates, reconcile
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -42,7 +42,7 @@ def _sector_parquet_exists(trade_date: str) -> bool:
     return (DATA_DIR / "archive" / day.strftime("%Y/%m") / f"{trade_date}.parquet").exists()
 
 
-def publish_sector_daily(trade_date: str) -> dict:
+def publish_sector_daily(trade_date: str, extras: dict | None = None) -> dict:
     """Publish one day's final sector observations to Serv00 from archived minutes."""
     day = datetime.fromisoformat(trade_date)
     path = DATA_DIR / "archive" / day.strftime("%Y/%m") / f"{trade_date}.parquet"
@@ -73,11 +73,13 @@ def publish_sector_daily(trade_date: str) -> dict:
             f"incomplete sector coverage for {trade_date}: {len(records)}/229; "
             "daily upload skipped"
         )
-    result = enrich_current_day(trade_date, records)
-    uploaded = result["serv00_upserted"]
+    if extras is None:
+        extras = fetch_extras([trade_date])[trade_date]
+    result = reconcile(trade_date, records, extras)
+    uploaded = result["serv00"]
     print(f"[FUNDFLOW:DAILY] Serv00 uploaded={uploaded} date={trade_date}", flush=True)
     return {"ok": True, "trade_date": trade_date, "sectors": len(records),
-            "serv00_upserted": uploaded, "crate_updated": result["crate_updated"], "source": "sector parquet final minute + Sina daily extras"}
+            "serv00_upserted": uploaded, "source": "sector parquet final minute"}
 
 
 def run(
@@ -147,7 +149,17 @@ def run(
         # day's sector close observations to Serv00 without fetching Sina daily.
         if not archive_only:
             try:
-                status["steps"]["serv00_sector_daily"] = publish_sector_daily(trade_date)
+                previous = prior_trade_dates(trade_date)
+                extras_by_day = fetch_extras([trade_date] + previous)
+                status["steps"]["serv00_sector_daily"] = publish_sector_daily(trade_date, extras_by_day[trade_date])
+                status["steps"]["sector_daily_recheck"] = {}
+                for previous_day in previous:
+                    if _sector_parquet_exists(previous_day):
+                        status["steps"]["sector_daily_recheck"][previous_day] = publish_sector_daily(previous_day, extras_by_day[previous_day])
+                    else:
+                        status["steps"]["sector_daily_recheck"][previous_day] = {"ok": False, "reason": "archived parquet unavailable; no unsafe partial Serv00 upload"}
+                if any(not item.get("ok", False) for item in status["steps"]["sector_daily_recheck"].values()):
+                    raise RuntimeError("prior-day recheck incomplete: missing archived parquet")
             except Exception as exc:
                 status["steps"]["serv00_sector_daily"] = {
                     "ok": False, "error": f"{type(exc).__name__}: {exc}",

@@ -1,95 +1,78 @@
+"""Validated Sina daily extras, with guarded current/prior-day reconciliation."""
 from __future__ import annotations
-
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 import requests
-
 from .sources.sina_daily import fetch_sector_daily
 from .sources.sina_history import sector_catalog
 from .services.cratedb import sql
 from .services.serv00_online import upload_daily_records
 
-EXTRAS = ("turnover", "main_net_amount", "main_net_ratio", "main_compass", "main_compass_count")
+EXTRAS = ('turnover', 'main_net_amount', 'main_net_ratio', 'main_compass', 'main_compass_count')
+MAP = dict(zip(EXTRAS, ('turnover','r0_net','r0_ratio','r0x_ratio','cnt_r0x_ratio')))
 
-
-def _number(value, integer=False):
-    if value in (None, "", "-"):
-        return None
-    return int(float(value)) if integer else float(value)
-
-
-def fetch_extras(targets: list[str], sleep_seconds: float = 0.3) -> dict[str, list[dict]]:
-    targets = sorted(set(date.fromisoformat(d).isoformat() for d in targets))
+def fetch_extras(days):
+    days = list(dict.fromkeys(days))
     session = requests.Session()
     sectors = sector_catalog(session)
-    if len(sectors) != 229 or len({(s["sector_type"], s["sector_code"]) for s in sectors}) != 229:
-        raise RuntimeError("Sina sector catalog incomplete")
-    rows = {day: {} for day in targets}
-    failures = []
+    if len(sectors) != 229 or len({(s['sector_type'], s['sector_code']) for s in sectors}) != 229:
+        raise RuntimeError('Sina catalog not 229 unique sectors')
+    data = {d: {} for d in days}
     for sector in sectors:
-        try:
-            points = fetch_sector_daily(session, sector, max(15, len(targets) + 5))
-            for point in points:
-                day = str(point.get("opendate"))
-                if day not in rows:
-                    continue
-                item = {
-                    "source": "sina", "sector_code": sector["sector_code"],
-                    "sector_type": sector["sector_type"], "sector_name": sector["sector_name"],
-                    "trade_date": day,
-                    "turnover": _number(point.get("turnover")),
-                    "main_net_amount": _number(point.get("r0_net")),
-                    "main_net_ratio": _number(point.get("r0_ratio")),
-                    "main_compass": _number(point.get("r0x_ratio")),
-                    "main_compass_count": _number(point.get("cnt_r0x_ratio"), True),
-                }
-                rows[day][(item["source"], item["sector_code"])] = item
-        except Exception as exc:
-            failures.append(f'{sector["sector_code"]}: {exc}')
-        time.sleep(sleep_seconds)
-    if failures:
-        raise RuntimeError(f"Sina daily fetch failures ({len(failures)}): {failures[:5]}")
-    result = {}
-    for day, entries in rows.items():
-        if len(entries) != 229:
-            raise RuntimeError(f"{day}: only {len(entries)}/229 daily records; no writes")
-        incomplete = [r["sector_code"] for r in entries.values() if any(r[k] is None for k in EXTRAS)]
-        if incomplete:
-            raise RuntimeError(f"{day}: missing extra fields for {len(incomplete)} sectors; no writes")
-        result[day] = list(entries.values())
-    return result
+        points = fetch_sector_daily(session, sector, 20)
+        for point in points:
+            day = str(point.get('opendate'))
+            if day not in data: continue
+            row = {'source':'sina', 'sector_code':sector['sector_code'], 'trade_date':day}
+            for field, key in MAP.items():
+                value = point.get(key)
+                if value in (None, '', '-'):
+                    raise RuntimeError(f'{day} {sector["sector_code"]}: missing {field}')
+                row[field] = int(float(value)) if field == 'main_compass_count' else float(value)
+            data[day][row['sector_code']] = row
+        time.sleep(0.3)
+    for day in days:
+        if len(data[day]) != 229:
+            raise RuntimeError(f'{day}: {len(data[day])}/229; no uploads')
+    return data
 
+def prior_trade_dates(day, limit=2):
+    result = sql('SELECT DISTINCT trade_date FROM doc.sector_flow_daily WHERE trade_date < ? ORDER BY trade_date DESC LIMIT ?',
+                 [day, limit])
+    values = []
+    for (raw,) in result.get('rows', []):
+        if isinstance(raw, (int, float)):
+            value = datetime.fromtimestamp(raw/1000, timezone.utc).date().isoformat()
+        else:
+            value = str(raw)[:10]
+        values.append(value)
+    if len(values) != limit: raise RuntimeError(f'Only {len(values)} prior trading days')
+    return values
 
-def update_crate_extras(records: list[dict]) -> int:
-    # UPDATE only: never create a partial daily row or overwrite base minute-derived fields.
-    statement = """UPDATE doc.sector_flow_daily SET
-      turnover = ?, main_net_amount = ?, main_net_ratio = ?,
-      main_compass = ?, main_compass_count = ?
+def update_crate(day, rows):
+    stmt = """UPDATE doc.sector_flow_daily SET
+      turnover = COALESCE(turnover, ?), main_net_amount = COALESCE(main_net_amount, ?),
+      main_net_ratio = COALESCE(main_net_ratio, ?), main_compass = COALESCE(main_compass, ?),
+      main_compass_count = COALESCE(main_compass_count, ?)
       WHERE source = ? AND sector_code = ? AND trade_date = ?"""
-    total = 0
-    for row in records:
-        args = [row[k] for k in EXTRAS] + [row["source"], row["sector_code"], row["trade_date"]]
-        result = sql(statement, args=args)
-        total += int(result.get("rowcount", 0))
-    if total != 229:
-        raise RuntimeError(f"CrateDB updated {total}/229 rows")
-    return total
+    bulk = [[*(row[f] for f in EXTRAS), row['source'], row['sector_code'], day]
+            for row in rows.values()]
+    result = sql(stmt, bulk_args=bulk)
+    counts = result.get('results', [])
+    if len(counts) != 229 or any(x.get('rowcount') != 1 for x in counts):
+        raise RuntimeError(f'CrateDB {day}: unexpected update counts; inspect before retry')
+    return 229
 
-
-def enrich_current_day(trade_date: str, base_records: list[dict]) -> dict:
-    daily = fetch_extras([trade_date])[trade_date]
-    lookup = {(r["source"], r["sector_code"]): r for r in daily}
-    if len(base_records) != 229:
-        raise RuntimeError("base records not complete")
+def reconcile(day, base_records, extras):
+    if len(base_records) != 229: raise RuntimeError(f'{day}: incomplete base records')
     merged = []
     for row in base_records:
-        key = (row["source"], row["sector_code"])
-        if key not in lookup:
-            raise RuntimeError(f"missing daily sector: {key}")
-        merged.append({**row, **{field: lookup[key][field] for field in EXTRAS}})
-    # Serv00 receives complete base+extra records, not a partial payload.
+        if row['source'] != 'sina' or row['sector_code'] not in extras:
+            raise RuntimeError(f'{day}: unexpected sector {row["sector_code"]}')
+        merged.append({**row, **{f:extras[row['sector_code']][f] for f in EXTRAS}})
+    if len({r['sector_code'] for r in merged}) != 229:
+        raise RuntimeError(f'{day}: duplicate sector')
     uploaded = upload_daily_records(merged)
-    if uploaded != 229:
-        raise RuntimeError(f"Serv00 uploaded {uploaded}/229")
-    crate = update_crate_extras(daily)
-    return {"ok": True, "trade_date": trade_date, "serv00_upserted": uploaded, "crate_updated": crate}
+    if uploaded != 229: raise RuntimeError(f'Serv00 {day}: {uploaded}/229')
+    crate = update_crate(day, extras)
+    return {'ok': True, 'date':day, 'serv00':uploaded, 'cratedb':crate}
