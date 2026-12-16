@@ -15,6 +15,7 @@ from .services.etf_index_repair import repair_etf_exchange, repair_indexes
 from .services.index_minute import retention as index_retention
 from .services.serv00_audit import audit_trade_date
 from .services.serv00_online import build_daily, upload_daily_records
+from .sector_daily_extras import enrich_current_day
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -72,12 +73,11 @@ def publish_sector_daily(trade_date: str) -> dict:
             f"incomplete sector coverage for {trade_date}: {len(records)}/229; "
             "daily upload skipped"
         )
-    uploaded = upload_daily_records(records)
-    if uploaded != len(records):
-        raise RuntimeError(f"Serv00 daily upload incomplete: {uploaded}/{len(records)}")
+    result = enrich_current_day(trade_date, records)
+    uploaded = result["serv00_upserted"]
     print(f"[FUNDFLOW:DAILY] Serv00 uploaded={uploaded} date={trade_date}", flush=True)
     return {"ok": True, "trade_date": trade_date, "sectors": len(records),
-            "serv00_upserted": uploaded, "source": "sector parquet final minute"}
+            "serv00_upserted": uploaded, "crate_updated": result["crate_updated"], "source": "sector parquet final minute + Sina daily extras"}
 
 
 def run(
