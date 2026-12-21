@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -111,18 +112,33 @@ def _repair_url() -> str:
     return base + "/api/v1/fundflow/repair"
 
 
-def _upload(records: list[dict], batch_size: int = 1000) -> int:
+def _upload(records: list[dict], batch_size: int = 100) -> int:
     total = 0
     url = _repair_url()
     for offset in range(0, len(records), batch_size):
         batch = records[offset:offset + batch_size]
+        body = json.dumps(
+            {"records": batch},
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
         response = requests.post(
             url,
-            headers={"Authorization": f"Bearer {SERV00_API_TOKEN}"},
-            json={"records": batch},
+            headers={
+                "Authorization": f"Bearer {SERV00_API_TOKEN}",
+                "Content-Type": "application/json",
+            },
+            data=body,
             timeout=(10, 120),
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            raise requests.HTTPError(
+                f"{exc}; batch={offset + 1}-{offset + len(batch)} "
+                f"of {len(records)}; response={response.text[:500]}"
+            ) from exc
         result = response.json()
         if not result.get("success"):
             raise RuntimeError(f"Serv00 repair failed: {result}")
