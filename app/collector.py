@@ -14,13 +14,12 @@ from .config import (
     SERV00_INGEST_URL,
     SINA_INTERVAL,
 )
-from .services.intraday_repair import maybe_start as start_sector_repair, repair_now
-from .services.index_rolling_repair import maybe_start as start_index_repair, repair_now as repair_indexes_history
-from .services.daily_finalize import finalize_parquet
+from .services.intraday_repair import maybe_start as start_sector_repair
+from .services.index_rolling_repair import maybe_start as start_index_repair
 from .services.local_store import append_csv, save_pending, write_json_atomic
 from .services.serv00 import post_batch
 from .sources.sina import fetch_snapshot
-from .services.index_minute import collect as collect_indexes, finalize as finalize_indexes
+from .services.index_minute import collect as collect_indexes
 
 TZ = ZoneInfo("Asia/Shanghai")
 FINAL_CHECK_TIMES = (dt_time(15, 35), dt_time(15, 40))
@@ -112,47 +111,26 @@ def run():
     repair_triggers: set[str] = set()
     final_checks: list[str] = []
     pending_flushed = 0
-    finalization_result = None
     status_path = DATA_DIR / "status" / "collector.json"
 
     while True:
         now = datetime.now(TZ)
         current_time = now.time()
 
-        # After the 15:40 final snapshot, keep retrying pending uploads until
-        # everything is delivered. 15:44 is the hard deadline; host safety-stop
-        # remains at 15:45.
-        if dt_time(15, 40) < current_time:
+        # Reserve the full 15:40 minute for the final closing_revision snapshot.
+        # The independent 15:50 cron reconcile owns history repair and Parquet.
+        # Collector only drains pending uploads and exits by 15:44.
+        if current_time >= dt_time(15, 41):
             final_1540_done = any(value.endswith("T15:40:00+08:00") for value in final_checks)
-            if final_1540_done and finalization_result is None:
-                try:
-                    print("[FINALIZE] final repair started", flush=True)
-                    repair_result = repair_now(now, sleep_seconds=0.25, num=300, mode="final")
-                    index_history_result = repair_indexes_history(now, minutes=None, mode="final")
-                    parquet_result = finalize_parquet(now.date())
-                    index_parquet_result = finalize_indexes(now.date())
-                    finalization_result = {
-                        "repair": repair_result,
-                        "index_history_repair": index_history_result,
-                        "parquet": parquet_result,
-                        "index": index_parquet_result,
-                    }
-                    print(f"[FINALIZE] completed complete={parquet_result.get('complete')}", flush=True)
-                except Exception as exc:
-                    finalization_result = {
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "completed_at": datetime.now(TZ).isoformat(timespec="seconds"),
-                    }
-                    print(f"[FINALIZE] failed: {finalization_result['error']}", flush=True)
             pending_flushed += retry_pending()
             remaining = pending_count()
-            if final_1540_done and finalization_result is not None and remaining == 0:
+            if final_1540_done and remaining == 0:
                 write_json_atomic(status_path, {
                     "state": "STOPPED",
                     "stopped_at": now.isoformat(timespec="seconds"),
-                    "reason": "post-close final repair and parquet completed",
+                    "reason": "post-close pending uploads drained; independent reconcile scheduled",
                     "final_checks": final_checks,
-                    "finalization": finalization_result,
+                    "finalization": None,
                     "pending_flushed": pending_flushed,
                     "pending_files": 0,
                 })
@@ -165,7 +143,7 @@ def run():
                     "final_checks": final_checks,
                     "pending_flushed": pending_flushed,
                     "pending_files": remaining,
-                    "finalization": finalization_result,
+                    "finalization": None,
                     "warning": None if final_1540_done else "15:40 final snapshot was not completed",
                 })
                 return
